@@ -634,12 +634,18 @@ input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);outline-
           <label for="sSoloTime">Время</label>
           <input class="mono" id="sSoloTime" type="text" placeholder="14:30">
         </div>
+      </div>
+      <div class="setgrid">
         <div class="field">
-          <label for="sFeeSolo">За тренировку</label>
-          <input class="mono" id="sFeeSolo" type="number" inputmode="numeric">
+          <label for="sSoloLow">Мало детей, ₽</label>
+          <input class="mono" id="sSoloLow" type="number" inputmode="numeric">
+        </div>
+        <div class="field">
+          <label for="sSoloHigh">Много детей, ₽</label>
+          <input class="mono" id="sSoloHigh" type="number" inputmode="numeric">
         </div>
       </div>
-      <div class="note">Детей не отмечаете — только что тренировку отвели. Сумма идёт в вашу зарплату. Пока не указано время, на вкладке «День» её не видно. Новая сумма действует на отметки с этого момента.</div>
+      <div class="note">Детей не отмечаете — только что тренировку отвели. Сумму выбираете при отметке: мало детей, много или другая. Она идёт в вашу зарплату. Пока не указано время, на вкладке «День» тренировки не видно.</div>
     </div>
 
     <div class="sect-label">Сколько уходит бассейну</div>
@@ -834,7 +840,9 @@ function defaults(){
     demo: true,
     settings: { feeGroup:1000, feeIndiv:500, poolChild:400, poolIndiv:900, adminFee:500, adminName:"Соня",
                 priceSub:0, priceIndiv:1800, priceOnce:0, priceTrial:0, theme:"auto", bossName:"",
-                feeSolo:1200, soloDays:[1,3], soloTime:"14:30", soloName:"Кот в шляпе" },
+                feeSolo:1200, soloDays:[1,3], soloTime:"14:30", soloName:"Кот в шляпе",
+                soloFeeLow:800, soloFeeHigh:1200 },
+    groupInfo: {},
     schedule: { 0:["10:00","11:00"], 1:[], 2:["17:00","18:00","19:00"], 3:["18:00"],
                 4:["17:00","18:00","19:00"], 5:[], 6:["10:00","11:00"] },
     kids: [],
@@ -1081,7 +1089,9 @@ function sessionsForDate(date){
   var i, t, k;
   for(i=0;i<planned.length;i++){
     t = planned[i]; k = keyOf(date,t); seen[t] = true;
-    out.push(S.sessions[k] || { date:date, time:t, type:"group", present:[], pay:[], off:false, ghost:true });
+    var gi = groupInfoAt(t);
+    out.push(S.sessions[k] || { date:date, time:t, type:"group", present:[], pay:[], off:false, ghost:true,
+                                gid: gi ? gi.id : undefined });
   }
   for(k in S.sessions){
     if(!S.sessions.hasOwnProperty(k)) continue;
@@ -1104,8 +1114,31 @@ function realSession(date, time){
     var planned = S.schedule[d] || [];
     var isPlanned = planned.indexOf(time) >= 0;
     S.sessions[k] = { date:date, time:time, type: isPlanned ? "group" : "indiv", present:[], pay:[], off:false };
+    var gi = isPlanned ? groupInfoAt(time) : null;
+    if(gi) S.sessions[k].gid = gi.id;
   }
   return S.sessions[k];
+}
+
+/* Название и своя ставка у группы (ОФП). Группа — это время, но тренировка
+   помнит id описания (gid): переедет время или удалят группу — прошлые
+   тренировки останутся при своей ставке. Ставка не снимком, как у обычных
+   групп: правка ставки пересчитывает прошлые тренировки этой группы
+   (нужно ОФП — сумму Коля ещё не назвал). */
+function groupInfoAt(time){
+  var g = S.groupInfo || {}, id;
+  for(id in g){
+    if(g.hasOwnProperty(id) && !g[id].gone && g[id].time === time) return g[id];
+  }
+  return null;
+}
+function groupInfoOf(s){
+  if(s.type !== "group" || !s.gid) return null;
+  return (S.groupInfo || {})[s.gid] || null;
+}
+function groupName(s){
+  var g = groupInfoOf(s);
+  return g && g.name ? g.name : "";
 }
 
 function poolOf(s){
@@ -1115,7 +1148,10 @@ function poolOf(s){
 function feeOf(s){
   if(s.type === "solo") return s.off ? 0 : (typeof s.fee === "number" ? s.fee : soloRate());
   if(s.off || !s.present.length) return 0;
-  return s.type === "group" ? S.settings.feeGroup : S.settings.feeIndiv;
+  if(s.noFee) return 0; // "я не работала": дети, бассейн, наличка, Соня — как обычно
+  if(s.type !== "group") return S.settings.feeIndiv;
+  var gi = groupInfoOf(s);
+  return gi && typeof gi.fee === "number" ? gi.fee : S.settings.feeGroup;
 }
 /* Админ: 500 ₽ за тренировку, где она была. Деньги школы — начальник
    переводит их тренеру, тренер отдаёт админу. Сумма запоминается в самой
@@ -1132,9 +1168,23 @@ function adminName(){
    только факт "отвела". Своя ставка, её платит начальник вместе с зарплатой.
    Отметка — отдельная запись "дата|solo", чтобы не столкнуться с группой
    в то же время. Ставка запоминается в отметке, как у админа. */
-function soloRate(){
-  var r = S.settings.feeSolo;
-  return (r === undefined || r === null || isNaN(r)) ? 1200 : r;
+/* Сумму называет Коля по числу людей: мало — 800, много — 1200. Аня выбирает
+   её при каждой отметке, сумма живёт в отметке (fee). */
+function soloFee(key, def){
+  var r = S.settings[key];
+  return (typeof r !== "number" || isNaN(r)) ? def : r;
+}
+function soloRate(){ return soloFee("soloFeeHigh", soloFee("feeSolo", 1200)); }
+/* сумма с прошлой отметки — чтобы на этой неделе не выбирать заново */
+function lastSoloFee(date){
+  var best = null, k, s;
+  for(k in S.sessions){
+    if(!S.sessions.hasOwnProperty(k)) continue;
+    s = S.sessions[k];
+    if(s.type !== "solo" || s.off || typeof s.fee !== "number" || s.date >= date) continue;
+    if(!best || s.date > best.date) best = s;
+  }
+  return best ? best.fee : soloRate();
 }
 function soloName(){
   var n = S.settings.soloName;
@@ -1148,7 +1198,7 @@ function soloOnDay(d){
 /* тренировка состоялась: отмечены дети или это "без детей" */
 function held(s){ return !s.off && (s.present.length > 0 || s.type === "solo"); }
 function typeLabel(s){
-  return s.type === "solo" ? soloName() : s.type === "indiv" ? "индивидуальная" : "группа";
+  return s.type === "solo" ? soloName() : s.type === "indiv" ? "индивидуальная" : (groupName(s) || "группа");
 }
 function adminOf(s){
   if(s.off || !s.admin) return 0;
@@ -1242,6 +1292,9 @@ function migrate(st){
   if(!Array.isArray(se.soloDays)) se.soloDays = [1,3];
   if(typeof se.soloTime !== "string") se.soloTime = "14:30";
   if(typeof se.soloName !== "string") se.soloName = "Кот в шляпе";
+  if(typeof se.soloFeeLow !== "number") se.soloFeeLow = 800;
+  if(typeof se.soloFeeHigh !== "number") se.soloFeeHigh = typeof se.feeSolo === "number" ? se.feeSolo : 1200;
+  if(!st.groupInfo || typeof st.groupInfo !== "object") st.groupInfo = {};
   return st;
 }
 
@@ -1397,13 +1450,14 @@ function renderDay(){
     var btn = document.createElement("button");
     btn.type = "button";
     btn.className = "slot" + (s.off ? " off" : marked ? (s.type==="indiv" ? " indiv done" : " done") : "");
-    var kindTxt = s.type === "indiv" ? "индивидуальная" : "группа";
+    var kindTxt = s.type === "indiv" ? "индивидуальная" : escapeHtml(groupName(s) || "группа");
     var status;
     if(s.off) status = '<span class="slot-status">отменена</span>';
     else if(!marked) status = '<span class="slot-status pending">не отмечено</span>';
     else if(s.type === "indiv") status = '<span class="slot-status">' + (s.present.length ? escapeHtml(kidName(s.present[0])) : "никого") + '</span>';
     else status = '<span class="slot-status"><b>' + s.present.length + '</b> из ' + kidsForSlot(s.time).length + '</span>';
     if(!s.off && s.admin) status = status.slice(0, -7) + ' · <span class="slot-adm">' + escapeHtml(adminName()) + '</span></span>';
+    if(!s.off && marked && s.noFee) status = status.slice(0, -7) + ' · без зарплаты</span>';
 
     btn.innerHTML =
       '<span class="slot-bar"></span>' +
@@ -1454,22 +1508,57 @@ function soloSlot(s){
     '<span class="slot-right">' +
       (s.ghost ? '' : '<span class="slot-sum mono">' + money(feeOf(s)) + '</span>') +
     '</span>';
-  btn.onclick = function(){
-    if(s.ghost){
-      S.sessions[soloKey(s.date)] = { date:s.date, time:s.time, type:"solo", present:[], pay:[], off:false, fee:soloRate() };
-      save(); renderDay();
-      return;
-    }
-    confirmModal("Снять отметку",
-      "Тренировка \"" + escapeHtml(soloName()) + "\" " + s.time + " больше не будет считаться отведённой, " +
-      money(feeOf(s)) + " уйдут из зарплаты.",
-      "Снять",
-      function(){
-        delete S.sessions[soloKey(s.date)];
-        save(); renderDay();
-      });
-  };
+  btn.onclick = function(){ soloModal(s); };
   return btn;
+}
+
+/* Отметка "отвела" с суммой: мало детей / много детей / другая сумма.
+   Сумма подставляется с прошлой отметки. */
+function soloModal(s){
+  var real = !s.ghost;
+  var lo = soloFee("soloFeeLow", 800), hi = soloFee("soloFeeHigh", 1200);
+  var cur = real ? feeOf(s) : lastSoloFee(s.date);
+  var d = parseIso(s.date);
+  openModal(
+    '<div class="modal-h">' + escapeHtml(soloName()) + " · " + s.time + '</div>' +
+    '<div class="note">' + DAYS[d.getDay()] + ", " + fmtShort(s.date) + (real ? " · отведена" : "") + '</div>' +
+    '<div class="field"><label>Сколько за эту тренировку</label>' +
+      '<div class="seg" id="soSeg">' +
+        '<button type="button" data-v="' + lo + '">Мало детей<br>' + money(lo) + '</button>' +
+        '<button type="button" data-v="' + hi + '">Много детей<br>' + money(hi) + '</button>' +
+      '</div></div>' +
+    '<div class="field"><label for="soOther">Другая сумма, ₽</label>' +
+      '<input class="mono" id="soOther" type="number" inputmode="numeric" placeholder="если Коля сказал другую"></div>' +
+    '<div class="btnrow"><button class="btn primary" id="soOk" type="button">' + (real ? "Сохранить" : "Отвела") + '</button>' +
+      '<button class="btn" id="soCancel" type="button">Отмена</button></div>' +
+    (real ? '<button class="btn danger" id="soDel" type="button">Снять отметку</button>' : ''),
+    function(c){
+      var picked = null, other = c.querySelector("#soOther");
+      var segBtns = c.querySelectorAll("#soSeg button");
+      function paint(){
+        segBtns.forEach(function(b){ b.classList.toggle("on", +b.getAttribute("data-v") === picked); });
+      }
+      if(cur === lo || cur === hi) picked = cur; else other.value = cur;
+      paint();
+      segBtns.forEach(function(b){
+        b.onclick = function(){ picked = +b.getAttribute("data-v"); other.value = ""; paint(); };
+      });
+      other.oninput = function(){ if(other.value !== ""){ picked = null; paint(); } };
+      c.querySelector("#soCancel").onclick = closeModal;
+      c.querySelector("#soOk").onclick = function(){
+        var v = other.value !== "" ? parseInt(other.value, 10) : picked;
+        if(v === null || isNaN(v) || v < 0){ other.focus(); return; }
+        var k = soloKey(s.date);
+        if(S.sessions[k]) S.sessions[k].fee = v;
+        else S.sessions[k] = { date:s.date, time:s.time, type:"solo", present:[], pay:[], off:false, fee:v };
+        save(); closeModal(); renderDay();
+      };
+      if(real) c.querySelector("#soDel").onclick = function(){
+        delete S.sessions[soloKey(s.date)];
+        save(); closeModal(); renderDay();
+      };
+    }
+  );
 }
 
 function row(k,v){
@@ -1650,7 +1739,8 @@ function renderSettings(){
 
   el("sSoloName").value = S.settings.soloName || "";
   el("sSoloTime").value = S.settings.soloTime || "";
-  el("sFeeSolo").value = soloRate();
+  el("sSoloLow").value = soloFee("soloFeeLow", 800);
+  el("sSoloHigh").value = soloFee("soloFeeHigh", 1200);
   var sd = el("sSoloDays");
   sd.innerHTML = "";
   WEEK_ORDER.forEach(function(d){
@@ -1719,7 +1809,8 @@ function renderWeek(){
     });
     var gk = document.createElement("div");
     gk.className = "gk";
-    gk.textContent = (days.length ? "" : "нет в расписании · ") +
+    var gi = groupInfoAt(t);
+    gk.textContent = (gi && gi.name ? gi.name + " · " : "") + (days.length ? "" : "нет в расписании · ") +
       n + " " + plural(n, "ребёнок", "ребёнка", "детей");
     mid.appendChild(ds); mid.appendChild(gk);
 
@@ -1771,6 +1862,14 @@ function groupModal(time){
       '<input class="mono" id="grTime" type="text" placeholder="17:00"></div>' +
     '<div class="field"><label>Дни, когда она ходит</label>' +
       '<div class="daypick" id="grDays"></div></div>' +
+    '<div class="setgrid">' +
+      '<div class="field"><label for="grName">Название</label>' +
+        '<input id="grName" type="text" autocomplete="off" placeholder="необязательно"></div>' +
+      '<div class="field"><label for="grFee">Ваша ставка, ₽</label>' +
+        '<input class="mono" id="grFee" type="number" inputmode="numeric" placeholder="' + S.settings.feeGroup + '"></div>' +
+    '</div>' +
+    '<div class="note">Название видно на вкладке «День», например ОФП. Ставка пустая — как у всех групп. ' +
+      'Поменяете ставку — прошлые тренировки этой группы пересчитаются.</div>' +
     '<div class="note" id="grNote"></div>' +
     '<div class="btnrow">' +
       (isNew ? '' : '<button class="btn" id="grDel" type="button">Удалить</button>') +
@@ -1780,6 +1879,12 @@ function groupModal(time){
     function(c){
       var inp = c.querySelector("#grTime");
       if(!isNew) inp.value = time;
+      var info = isNew ? null : groupInfoAt(time);
+      var nameEl = c.querySelector("#grName"), feeEl = c.querySelector("#grFee");
+      if(info){
+        nameEl.value = info.name || "";
+        if(typeof info.fee === "number") feeEl.value = info.fee;
+      }
       var dp = c.querySelector("#grDays");
       WEEK_ORDER.forEach(function(d){
         var b = document.createElement("button");
@@ -1813,6 +1918,8 @@ function groupModal(time){
             WEEK_ORDER.forEach(function(d){
               S.schedule[d] = (S.schedule[d] || []).filter(function(x){ return x !== time; });
             });
+            // описание не стираем: по нему считаются прошлые тренировки
+            if(info) info.gone = true;
             save(); renderAll();
           });
       };
@@ -1825,6 +1932,18 @@ function groupModal(time){
           btn.textContent = "Отметьте хотя бы один день";
           setTimeout(function(){ btn.textContent = "Сохранить"; }, 1800);
           return;
+        }
+        var nm = nameEl.value.trim();
+        var fee = feeEl.value.trim() === "" ? null : parseInt(feeEl.value, 10);
+        if(fee !== null && (isNaN(fee) || fee < 0)){ feeEl.focus(); feeEl.select(); return; }
+        // слили с группой в другое время — её описание больше не действует
+        var there = groupInfoAt(t);
+        if(there && there !== info) there.gone = true;
+        if(info){ info.time = t; info.name = nm; info.fee = fee; }
+        else if(nm || fee !== null){
+          var id = uid();
+          S.groupInfo = S.groupInfo || {};
+          S.groupInfo[id] = { id:id, time:t, name:nm, fee:fee };
         }
         WEEK_ORDER.forEach(function(d){
           S.schedule[d] = (S.schedule[d] || []).filter(function(x){
@@ -2019,8 +2138,8 @@ function renderAtt(){
   var s = currentSession();
   if(!s) return;
   el("attTime").textContent = s.time;
-  el("attKind").textContent = (s.type === "indiv" ? "Индивидуальная" : "Группа") + " · " + fmtShort(s.date) +
-    (s.off ? " · отменена" : "");
+  el("attKind").textContent = (s.type === "indiv" ? "Индивидуальная" : (groupName(s) || "Группа")) + " · " + fmtShort(s.date) +
+    (s.off ? " · отменена" : "") + (!s.off && s.noFee ? " · без зарплаты" : "");
 
   var list = el("attList");
   list.innerHTML = "";
@@ -2365,7 +2484,8 @@ function kidModal(kid){
         }
         all.forEach(function(t){
           var b = document.createElement("button");
-          b.type = "button"; b.textContent = t;
+          var gi = groupInfoAt(t);
+          b.type = "button"; b.textContent = t + (gi && gi.name ? " " + gi.name : "");
           if(chosen.indexOf(t) >= 0) b.className = "on";
           b.onclick = function(){
             var i = chosen.indexOf(t);
@@ -2653,13 +2773,23 @@ function moneyModal(edit){
 function sessionMenu(){
   var s = currentSession();
   openModal(
-    '<div class="modal-h">' + s.time + " · " + (s.type === "indiv" ? "индивидуальная" : "группа") + '</div>' +
+    '<div class="modal-h">' + s.time + " · " + escapeHtml(typeLabel(s)) + '</div>' +
+    '<div class="btnrow"><button class="btn" id="xFee" type="button">' +
+      (s.noFee ? "Я работала: вернуть зарплату" : "Я не работала: без зарплаты") + '</button></div>' +
+    '<div class="note">' + (s.noFee
+      ? "Сейчас зарплата за эту тренировку не начисляется. Дети, бассейн, наличка и " + escapeHtml(adminName()) + " считаются как обычно."
+      : "Если вела " + escapeHtml(adminName()) + " или кто-то ещё: дети, бассейн, наличка и отчёт останутся как обычно, не будет только вашей зарплаты.") + '</div>' +
     '<div class="btnrow"><button class="btn" id="xType" type="button">Сделать ' + (s.type === "indiv" ? "групповой" : "индивидуальной") + '</button></div>' +
     '<div class="btnrow"><button class="btn" id="xOff" type="button">' + (s.off ? "Вернуть тренировку" : "Отменить тренировку") + '</button></div>' +
     '<div class="btnrow"><button class="btn" id="xDel" type="button">Удалить из дня</button></div>' +
     '<button class="btn" id="xCancel" type="button">Закрыть</button>',
     function(c){
       c.querySelector("#xCancel").onclick = closeModal;
+      c.querySelector("#xFee").onclick = function(){
+        touched(s);
+        if(s.noFee) delete s.noFee; else s.noFee = true;
+        save(); closeModal(); renderAtt(); renderDay();
+      };
       c.querySelector("#xType").onclick = function(){
         touched(s);
         s.type = s.type === "indiv" ? "group" : "indiv";
@@ -2870,7 +3000,7 @@ function csvVisits(){
       var pay = (sn.pay || []).filter(function(x){ return x.kidId === id; })[0];
       rows.push([
         sn.date, DAYS[d.getDay()], sn.time,
-        sn.type === "indiv" ? "индивидуальная" : "группа",
+        typeLabel(sn),
         k ? (k.name || "") : "удалён", k ? (k.first || "") : "",
         per,
         pay ? pay.amount : "",
@@ -3167,8 +3297,8 @@ el("sSoloTime").onchange = function(){
   S.settings.soloTime = t; save(); renderDay();
 };
 
-["sFeeGroup","sFeeIndiv","sFeeSolo","sPoolChild","sPoolIndiv","sAdminFee","sPriceSub","sPriceIndiv","sPriceOnce","sPriceTrial"].forEach(function(id){
-  var map = { sFeeGroup:"feeGroup", sFeeIndiv:"feeIndiv", sFeeSolo:"feeSolo", sPoolChild:"poolChild", sPoolIndiv:"poolIndiv",
+["sFeeGroup","sFeeIndiv","sSoloLow","sSoloHigh","sPoolChild","sPoolIndiv","sAdminFee","sPriceSub","sPriceIndiv","sPriceOnce","sPriceTrial"].forEach(function(id){
+  var map = { sFeeGroup:"feeGroup", sFeeIndiv:"feeIndiv", sSoloLow:"soloFeeLow", sSoloHigh:"soloFeeHigh", sPoolChild:"poolChild", sPoolIndiv:"poolIndiv",
               sAdminFee:"adminFee",
               sPriceSub:"priceSub", sPriceIndiv:"priceIndiv",
               sPriceOnce:"priceOnce", sPriceTrial:"priceTrial" };
